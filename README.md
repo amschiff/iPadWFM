@@ -2,6 +2,8 @@
 
 A small macOS application that measures an iPad’s Wi-Fi traffic over USB and displays per-process totals and remote addresses. It provides an AppKit window and a terminal interface. Usage instructions are in the app’s Help menu or `--help`.
 
+Only Apple Silicon is supported.
+
 ## Build and run
 
 Requires macOS, Rust with edition 2024 support, and Apple’s Xcode or Command Line Tools. Run from the repository root:
@@ -12,7 +14,7 @@ cargo build --locked --release
 open "target/iPad Wi-Fi Meter.app"
 ```
 
-`build-app.sh` packages the local-architecture release executable as an ad hoc signed Finder app. The standalone optimized executable is `target/release/ipad-wifi-meter`. Developer ID signing, notarization, and universal builds are separate distribution steps.
+`build-app.sh` packages the local-architecture release executable as an ad hoc signed Finder app. The standalone optimized executable is `target/release/ipad-wifi-meter`. Developer ID signing and notarization are separate distribution steps.
 
 For terminal development:
 

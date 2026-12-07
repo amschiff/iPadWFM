@@ -4,6 +4,8 @@
 
 This Rust 2024 application measures an iPad’s Wi-Fi traffic over USB and presents per-process totals in a macOS window or terminal.
 
+Only Apple Silicon is supported.
+
 - `src/main.rs`: device connection, packet accounting, rendering orchestration, and unit tests.
 - `src/display.rs`: terminal input/output, navigation state, and Rust bindings to the native window.
 - `src/dns.rs`: background reverse DNS resolution and its in-memory cache.
