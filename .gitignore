@@ -1,0 +1,6 @@
+# Rust build output, including the generated macOS app bundle.
+/target/
+
+# macOS Finder metadata and AppleDouble files.
+.DS_Store
+._*

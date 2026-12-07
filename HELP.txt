@@ -1,0 +1,19 @@
+iPad Wi-Fi Meter Help
+
+Connect one unlocked iPad by USB and confirm Trust on both devices. Keep the Mac awake. Connection failures retry automatically; the error clears on success and existing totals are retained.
+
+Space: next page; wrapping to page one resumes ranking.
+Up/Down: select a process and hold the row order.
+Return: show the selected process’s remote addresses.
+Escape: return to processes (or close terminal Help).
+?: show Help; press ? again to close terminal Help.
+Command-Q or close the main window: quit. In a terminal, use Control-C.
+
+Counts are rounded to whole MiB, with commas. “+” means a small amount; “0” means none. The app saves no history or packet captures. Third-party licenses are in the Help menu and linked from About.
+
+------------------------------------------------------------
+Technical notes
+
+1 MiB = 1,048,576 bytes; “+” means a nonzero value below 512 KiB. Totals are rounded independently, so displayed rows may not add up exactly.
+
+Bytes include local Wi-Fi. Reverse DNS runs on the Mac for visible IP addresses; a dash means no name was found. Unknown-direction bytes are assigned to a peer once direction is identified. Totals include unattributed processes, ambiguous directions, and non-IP frames. After 4,096 endpoint-pair/flag combinations per process, additional combinations go in the other bucket. Counters and DNS results stay in memory for this run.
