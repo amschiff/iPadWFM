@@ -1,0 +1,17 @@
+[package]
+name = "ipad-wifi-meter"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+idevice = { version = "=0.1.68", default-features = false, features = ["usbmuxd", "pcapd", "ring"] }
+tokio = { version = "1", features = ["macros", "rt", "signal", "time", "sync"] }
+libc = "0.2"
+socket2 = "0.6"
+
+[profile.release]
+strip = true
+
+[build-dependencies]
+cc = "1"
