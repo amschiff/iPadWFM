@@ -1,5 +1,12 @@
+//! iPad Wi-Fi traffic meter: USB connection lifecycle, accounting, and report frames.
+//!
+//! Counters retain raw bytes and I/O flags so newly learned directions can
+//! reclassify earlier packets. Only presentation rounds values to MiB.
+//! AppKit owns the main thread; capture and terminal input run separately.
+
 mod display;
 mod dns;
+
 use display::{Browser, Event};
 use idevice::{
     IdeviceService,
@@ -10,13 +17,14 @@ use idevice::{
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::{
     collections::BTreeMap,
-    io::{self, IsTerminal, Write},
+    io::{self, IsTerminal},
     time::{Duration, Instant},
 };
 use tokio::time::{MissedTickBehavior, interval, timeout};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+/// Open pcapd only after verifying there is exactly one USB-connected iPad.
 async fn connect() -> Result<PcapdClient> {
     let addr = UsbmuxdAddr::default();
     let mut mux = addr.connect(1).await?;
@@ -114,6 +122,7 @@ fn observe_direction(p: &DevicePacket) -> Option<Direction> {
     None
 }
 
+/// Source/destination IPs, or no pair for unsupported or truncated frames.
 type Endpoints = Option<(IpAddr, IpAddr)>;
 fn endpoints(p: &DevicePacket) -> Endpoints {
     let offset = if p.frame_pre_length == 0 {
@@ -144,6 +153,7 @@ fn endpoints(p: &DevicePacket) -> Endpoints {
     }
 }
 #[derive(Default)]
+/// In-memory Wi-Fi byte counts, retained across transient connection failures.
 struct Meter {
     rows: BTreeMap<String, BTreeMap<u8, u64>>,
     directions: BTreeMap<u8, Direction>,
@@ -179,6 +189,7 @@ impl Meter {
         *peers.entry(key).or_default() += u64::from(p.packet_length);
         *self.rows.entry(name).or_default().entry(p.io).or_default() += u64::from(p.packet_length);
     }
+    /// Return received, sent, unknown, and total bytes using current calibration.
     fn values(&self, counts: &BTreeMap<u8, u64>) -> [u64; 4] {
         let mut result = [0; 4];
         for (flag, bytes) in counts {
@@ -218,6 +229,52 @@ impl Meter {
     }
 }
 
+/// Round only for display; preserve zero and distinguish small nonzero counts.
+fn format_mib(bytes: u64) -> String {
+    const MIB: u64 = 1 << 20;
+    if bytes == 0 {
+        return "0".into();
+    }
+    if bytes < MIB / 2 {
+        return "+".into();
+    }
+    // Divide before rounding to avoid overflowing even for u64::MAX.
+    let rounded = bytes / MIB + u64::from(bytes % MIB >= MIB / 2);
+    let digits = rounded.to_string();
+    let mut grouped = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
+}
+
+/// Current connection state; a successful attempt replaces any previous error.
+#[derive(Default)]
+enum ConnectionStatus {
+    #[default]
+    Connecting,
+    Ready,
+    Failed(String),
+}
+impl ConnectionStatus {
+    fn complete<T>(&mut self, result: Result<T>) -> Option<T> {
+        match result {
+            Ok(client) => {
+                *self = Self::Ready;
+                Some(client)
+            }
+            Err(error) => {
+                *self = Self::Failed(format!("{error} Retrying…"));
+                None
+            }
+        }
+    }
+}
+
+/// Navigation and presentation state shared by terminal and native reports.
 struct Screen {
     browser: Browser,
     resolver: dns::Resolver,
@@ -229,14 +286,35 @@ impl Screen {
     fn limit(&self) -> usize {
         self.size
             .0
-            .saturating_sub(7)
+            .saturating_sub(9)
             .checked_div(if self.browser.process.is_some() { 2 } else { 1 })
             .unwrap_or(1)
             .max(1)
     }
-    fn paint(&mut self, m: &Meter, error: Option<&str>, ended: bool) {
+    fn event(&mut self, event: Event) {
+        match event {
+            Event::Size(rows, cols) => self.size = (rows, cols),
+            Event::Key(key) => self.browser.key(key, self.limit()),
+        }
+    }
+    fn paint(&mut self, m: &Meter, status: &ConnectionStatus, ended: bool) {
         if !self.gui {
             self.size = display::tty_size();
+        }
+        let frame = self.frame(m, status, ended);
+        display::present_table(
+            self.gui,
+            &frame,
+            self.browser.keys.len(),
+            self.browser.cursor,
+            self.browser.keys.len().div_ceil(self.limit()).max(1),
+            self.browser.process.is_some(),
+        );
+    }
+    /// Compose a complete replacement frame, including the current status line.
+    fn frame(&mut self, m: &Meter, status: &ConnectionStatus, ended: bool) -> String {
+        if self.browser.help && !self.gui {
+            return display::HELP.to_owned();
         }
         let detail = self.browser.process.is_some();
         let data: BTreeMap<_, _> = match &self.browser.process {
@@ -266,7 +344,7 @@ impl Screen {
             self.browser.process.as_deref().unwrap_or("All processes")
         ));
         let mut warnings = Vec::new();
-        if let Some(e) = error {
+        if let ConnectionStatus::Failed(e) = status {
             warnings.push(e.to_owned());
         }
         if total[2] > 0 {
@@ -278,12 +356,18 @@ impl Screen {
                 m.unreadable_names
             ));
         }
-        lines.push(if warnings.is_empty() {
+        lines.push(if matches!(status, ConnectionStatus::Connecting) {
+            "Connecting… Unlock the iPad and confirm Trust on both devices.".into()
+        } else if warnings.is_empty() {
             String::new()
         } else {
             format!(
                 "{}: {}",
-                if error.is_some() { "Error" } else { "Warning" },
+                if matches!(status, ConnectionStatus::Failed(_)) {
+                    "Error"
+                } else {
+                    "Warning"
+                },
                 warnings.join(" / ")
             )
         });
@@ -298,11 +382,16 @@ impl Screen {
             .checked_div(4)
             .unwrap_or(12)
             .clamp(8, 13);
-        let header = if detail { "Remote IP" } else { "Process" };
+        let header = if detail {
+            "Remote IP (MiB)"
+        } else {
+            "Process (MiB)"
+        };
         lines.push(format!(
             "  {header:<19} {:>nwidth$} {:>nwidth$} {:>nwidth$} {:>nwidth$}",
             "Received", "Sent", "Unknown", "Total"
         ));
+        lines.push("─".repeat(self.size.1.saturating_sub(1)));
         for (idx, key) in self
             .browser
             .keys
@@ -316,7 +405,10 @@ impl Screen {
             let numeric = |v: [u64; 4]| {
                 format!(
                     "{:>nwidth$} {:>nwidth$} {:>nwidth$} {:>nwidth$}",
-                    v[0], v[1], v[2], v[3]
+                    format_mib(v[0]),
+                    format_mib(v[1]),
+                    format_mib(v[2]),
+                    format_mib(v[3])
                 )
             };
             if detail {
@@ -333,11 +425,16 @@ impl Screen {
         }
         lines.push(format!(
             "  {:19} {:>nwidth$} {:>nwidth$} {:>nwidth$} {:>nwidth$}",
-            "Total bytes", total[0], total[1], total[2], total[3]
+            "Total MiB",
+            format_mib(total[0]),
+            format_mib(total[1]),
+            format_mib(total[2]),
+            format_mib(total[3])
         ));
         if !ended {
+            lines.push(String::new());
             lines.push(format!(
-                "Page {}/{}   Space: next   ↑/↓: select   {}   Ctrl-C: quit",
+                "Page {}/{}   Space: next   ↑/↓: select   {}   ?: Help   Ctrl-C: quit",
                 page + 1,
                 pages,
                 if detail { "Esc: back" } else { "Return: IPs" }
@@ -345,7 +442,7 @@ impl Screen {
         }
         // A narrow screen should clip each line independently, not wrap and push
         // the page controls or warning off screen.
-        let frame = lines
+        lines
             .iter()
             .map(|line| {
                 line.chars()
@@ -353,26 +450,12 @@ impl Screen {
                     .collect::<String>()
             })
             .collect::<Vec<_>>()
-            .join("\n");
-        display::present_table(
-            self.gui,
-            &frame,
-            self.browser.keys.len(),
-            self.browser.cursor,
-            pages,
-            detail,
-        );
+            .join("\n")
     }
 }
 
+/// Retry device failures while keeping input, redraws, and shutdown responsive.
 async fn run(gui: bool, mut events: tokio::sync::mpsc::UnboundedReceiver<Event>) -> Result<()> {
-    display::present(
-        gui,
-        "iPad Wi-Fi Meter\nConnecting… Unlock the iPad and confirm Trust in Finder and on the iPad.",
-    );
-    let mut client = timeout(Duration::from_secs(30), connect())
-        .await
-        .map_err(|_| "Timed out. Confirm trust and reopen the meter.")??;
     let mut m = Meter::default();
     let mut screen = Screen {
         browser: Browser::default(),
@@ -390,41 +473,62 @@ async fn run(gui: bool, mut events: tokio::sync::mpsc::UnboundedReceiver<Event>)
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let stop = tokio::signal::ctrl_c();
     tokio::pin!(stop);
-    let error = 'capture: loop {
-        let packet = client.next_packet();
-        tokio::pin!(packet);
-        loop {
+    let mut status = ConnectionStatus::Connecting;
+    screen.paint(&m, &status, false);
+    'running: loop {
+        let retry = matches!(status, ConnectionStatus::Failed(_));
+        let attempt = async {
+            if retry {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            timeout(Duration::from_secs(30), connect())
+                .await
+                .map_err(|_| "Connection timed out. Confirm Trust on both devices.")?
+        };
+        tokio::pin!(attempt);
+        let result = loop {
             tokio::select! {biased;
-                signal=&mut stop=>{signal?;break 'capture None;}
-                Some(e)=events.recv()=>{match e {
-                    Event::Size(rows,cols)=>screen.size=(rows,cols),
-                    Event::Key(key)=>screen.browser.key(key,screen.limit())
-                }screen.paint(&m,None,false);}
-                _=timer.tick()=>screen.paint(&m,None,false),
-                result=&mut packet=>match result{
-                    Ok(p)=>{m.add(&p);break;}
-                    Err(idevice::IdeviceError::Utf8(_))=>{m.unreadable_names+=1;break;}
-                    Err(e)=>break 'capture Some(format!("Capture stopped ({e}). Reconnect and reopen."))
+                signal = &mut stop => { signal?; break 'running; }
+                Some(event) = events.recv() => {
+                    screen.event(event);
+                    screen.paint(&m, &status, false);
                 }
+                _ = timer.tick() => screen.paint(&m, &status, false),
+                result = &mut attempt => break result,
             }
-        }
-    };
-    // Keep the last page readable in the Finder window after a disconnect.
-    screen.paint(&m, error.as_deref(), !gui);
-    if let Some(message) = error {
-        if gui {
+        };
+        let client = status.complete(result);
+        // Repaint immediately on success, even before the first packet arrives.
+        screen.paint(&m, &status, false);
+        let Some(mut client) = client else { continue };
+        let error = 'capture: loop {
+            // Keep the same read alive across redraws and keyboard events.
+            let packet = client.next_packet();
+            tokio::pin!(packet);
             loop {
-                if let Some(e) = events.recv().await {
-                    match e {
-                        Event::Key(k) => screen.browser.key(k, screen.limit()),
-                        Event::Size(r, c) => screen.size = (r, c),
+                tokio::select! {biased;
+                    signal = &mut stop => { signal?; break 'running; }
+                    Some(event) = events.recv() => {
+                        screen.event(event);
+                        screen.paint(&m, &status, false);
                     }
-                    screen.paint(&m, Some(&message), false);
+                    _ = timer.tick() => screen.paint(&m, &status, false),
+                    result = &mut packet => match result {
+                        Ok(packet) => { m.add(&packet); break; }
+                        Err(idevice::IdeviceError::Utf8(_)) => {
+                            m.unreadable_names += 1;
+                            break;
+                        }
+                        Err(error) => break 'capture format!("Capture stopped ({error}). Retrying…"),
+                    }
                 }
             }
-        }
-        return Ok(());
+        };
+        status = ConnectionStatus::Failed(error);
+        screen.paint(&m, &status, false);
     }
+    screen.browser.help = false;
+    screen.paint(&m, &status, !gui);
     Ok(())
 }
 
@@ -437,9 +541,7 @@ fn launch(gui: bool, events: tokio::sync::mpsc::UnboundedReceiver<Event>) -> boo
     {
         Ok(()) => true,
         Err(e) => {
-            let message = format!(
-                "iPad Wi-Fi Meter\nError: {e}\n\nConnect one unlocked iPad with a USB data cable.\nIn Finder select the iPad, then confirm Trust on both devices.\nReopen the meter to retry."
-            );
+            let message = format!("iPad Wi-Fi Meter\nError: {e}");
             if gui {
                 display::present(true, &message);
             } else {
@@ -450,13 +552,17 @@ fn launch(gui: bool, events: tokio::sync::mpsc::UnboundedReceiver<Event>) -> boo
     }
 }
 fn main() {
+    if std::env::args().any(|arg| arg == "--help" || arg == "-h") {
+        print!("{}", display::HELP);
+        return;
+    }
+    if std::env::args().any(|arg| arg == "--licenses") {
+        print!("{}", include_str!("../THIRD_PARTY_LICENSES.txt"));
+        return;
+    }
     let events = display::input();
     #[cfg(target_os = "macos")]
-    if !io::stdin().is_terminal()
-        && std::env::current_exe()
-            .is_ok_and(|p| p.to_string_lossy().contains(".app/Contents/MacOS/"))
-        && !std::env::args().any(|a| a == "--cli")
-    {
+    if !io::stdin().is_terminal() && !std::env::args().any(|a| a == "--cli") {
         std::thread::spawn(move || launch(true, events));
         display::window();
         return;
@@ -469,6 +575,72 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connection_recovery_clears_the_error_before_any_packets_arrive() {
+        let mut status = ConnectionStatus::Connecting;
+        let mut screen = Screen {
+            browser: Browser::default(),
+            resolver: dns::Resolver::new(),
+            size: (28, 105),
+            gui: false,
+            start: Instant::now(),
+        };
+        let meter = Meter::default();
+        assert!(
+            status
+                .complete::<()>(Err("No iPad connected.".into()))
+                .is_none()
+        );
+        assert!(
+            screen
+                .frame(&meter, &status, false)
+                .contains("Error: No iPad connected.")
+        );
+        assert_eq!(status.complete(Ok(())), Some(()));
+        let recovered = screen.frame(&meter, &status, false);
+        assert!(!recovered.contains("Error:"));
+        assert!(!recovered.contains("Retrying"));
+        assert!(recovered.contains("Total MiB"));
+        assert!(recovered.lines().nth(3).unwrap().starts_with('─'));
+        assert!(recovered.contains("\n\nPage "));
+    }
+
+    #[test]
+    fn mib_counts_round_group_and_distinguish_small_values() {
+        for (bytes, expected) in [
+            (0, "0"),
+            (1, "+"),
+            (524_287, "+"),
+            (524_288, "1"),
+            (1_048_576, "1"),
+            (1_572_863, "1"),
+            (1_572_864, "2"),
+            (999 * 1_048_576, "999"),
+            (1_000 * 1_048_576 - 524_288, "1,000"),
+            (1_234_567 * 1_048_576, "1,234,567"),
+            (u64::MAX, "17,592,186,044,416"),
+        ] {
+            assert_eq!(format_mib(bytes), expected, "{bytes} bytes");
+        }
+    }
+
+    #[test]
+    fn terminal_help_preserves_navigation_state() {
+        let mut browser = Browser::default();
+        browser.update(vec!["A".into(), "B".into()]);
+        browser.key(b'j', 2);
+        browser.key(b'?', 2);
+        assert!(browser.help);
+        browser.key(b'k', 2);
+        assert_eq!(browser.cursor, 1);
+        browser.key(b'b', 2);
+        assert!(!browser.help);
+        assert_eq!(browser.cursor, 1);
+        browser.key(b'?', 2);
+        browser.key(b'?', 2);
+        assert!(!browser.help);
+    }
 
     fn packet(interface: &str, name: &str, flag: u8, ipv6: bool, reply: bool) -> DevicePacket {
         // Real pcapd v2 framing, including the interface unit and mixed-endian PID.

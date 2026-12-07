@@ -1,22 +1,51 @@
 # iPad Wi-Fi Meter
 
-Unzip the Mac download and open **iPad Wi-Fi Meter.app**. Connect the unlocked iPad by USB and approve Trust in Finder and on the iPad if prompted. Keep the Mac awake during a measurement.
+A small macOS application that measures an iPad’s Wi-Fi traffic over USB and displays per-process totals and remote addresses. It provides an AppKit window and a terminal interface. Usage instructions are in the app’s Help menu or `--help`.
 
-The app opens its own AppKit window. The View menu provides paging, row selection, remote addresses, and Back to Processes. The application menu includes About and Quit (Command-Q). Space cycles through pages. The up and down arrows select a process, Return shows its remote IP addresses, and Escape returns to the process list. Browsing holds the row order while counts continue updating. Returning to page one with Space resumes ranking. Control-C or closing the window quits. A connection error stays visible.
+## Build and run
 
-Bytes include local Wi-Fi. Reverse DNS runs on the Mac in the background for visible IP addresses. A dash means no name was found. Unknown-direction bytes are assigned to a peer once the I/O flag can be identified. Totals include unattributed processes, ambiguous directions and non-IP frames. After 4,096 distinct endpoint-pair/flag combinations for a process, additional combinations are grouped in the other bucket. This meter keeps its counters and DNS cache in memory for this run. It writes no history or packet captures.
+Requires macOS, Rust with edition 2024 support, and Apple’s Xcode or Command Line Tools. Run from the repository root:
 
-## Terminal and source builds
+```sh
+cargo build --locked --release
+./build-app.sh
+open "target/iPad Wi-Fi Meter.app"
+```
 
-To run in an existing shell, execute the file inside the app:
+`build-app.sh` packages the local-architecture release executable as an ad hoc signed Finder app. The standalone optimized executable is `target/release/ipad-wifi-meter`. Developer ID signing, notarization, and universal builds are separate distribution steps.
 
-    "/path/to/iPad Wi-Fi Meter.app/Contents/MacOS/iPad Wi-Fi Meter" --cli
+For terminal development:
 
-Control-C returns to that shell and leaves final totals visible.
+```sh
+cargo run --locked -- --cli
+```
 
-On a Mac with Rust and Apple build tools:
+Live capture requires exactly one unlocked, trusted iPad connected by USB. Help and license output work without one:
 
-    cargo test --locked
-    cargo build --locked --release
+```sh
+cargo run --locked -- --help
+cargo run --locked -- --licenses
+```
 
-To build the Finder bundle for the local architecture, run ./build-app.sh. The distributed binary contains Intel and Apple Silicon slices targeting macOS 12 or newer. Developer ID signing and notarization are deferred.
+## Development checks
+
+Run after every code edit:
+
+```sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+```
+
+Use `cargo fmt` to fix formatting. The unit tests and tiny executable smoke test require no connected iPad. See [AGENTS.md](AGENTS.md) for contributor conventions.
+
+## Third-party notices
+
+After dependency changes, use Python 3 to regenerate and verify the embedded offline report from downloaded Cargo sources:
+
+```sh
+python3 scripts/generate-licenses.py
+python3 scripts/generate-licenses.py --check
+```
+
+Supplemental notice sources are documented in [licenses/README.md](licenses/README.md). This project uses the [MIT license](LICENSE.md).

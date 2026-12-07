@@ -1,15 +1,37 @@
-use super::*;
+//! Display adapters, input events, and navigation state for both interfaces.
+//!
+//! Native callbacks enqueue events rather than mutating capture state. AppKit
+//! copies rendered strings before dispatching them to its main thread.
+
 #[cfg(target_os = "macos")]
 use std::ffi::CString;
-use std::{io::Read, sync::OnceLock};
+use std::{
+    io::{self, IsTerminal, Read, Write},
+    sync::OnceLock,
+};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 #[derive(Clone, Copy)]
+/// Normalized input from AppKit or the terminal reader.
 pub enum Event {
     Key(u8),
     Size(usize, usize),
 }
 static INPUT: OnceLock<UnboundedSender<Event>> = OnceLock::new();
+pub const HELP: &str = include_str!("../HELP.txt");
+
+// These static NUL-terminated strings remain valid for every AppKit call.
+#[unsafe(no_mangle)]
+pub extern "C" fn meter_help() -> *const libc::c_char {
+    concat!(include_str!("../HELP.txt"), "\0").as_ptr().cast()
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn meter_licenses() -> *const libc::c_char {
+    concat!(include_str!("../THIRD_PARTY_LICENSES.txt"), "\0")
+        .as_ptr()
+        .cast()
+}
+/// Initialize the process-wide input channel once, before starting either UI.
 pub fn input() -> UnboundedReceiver<Event> {
     let (tx, rx) = unbounded_channel();
     INPUT.set(tx).ok();
@@ -41,6 +63,7 @@ unsafe extern "C" {
 }
 #[cfg(target_os = "macos")]
 pub fn window() {
+    // SAFETY: called once on the main thread; AppKit runs until application exit.
     unsafe { meter_window() }
 }
 pub fn present(gui: bool, s: &str) {
@@ -50,6 +73,7 @@ pub fn present_table(gui: bool, s: &str, rows: usize, cursor: usize, pages: usiz
     #[cfg(target_os = "macos")]
     if gui {
         let text = CString::new(s.replace('\0', "")).unwrap();
+        // SAFETY: meter_frame copies the NUL-terminated string before returning.
         unsafe { meter_frame(text.as_ptr(), rows, cursor, pages, detail) };
         return;
     }
@@ -58,16 +82,31 @@ pub fn present_table(gui: bool, s: &str, rows: usize, cursor: usize, pages: usiz
     if out.is_terminal() {
         let _ = write!(out, "\x1b[H\x1b[J");
     }
-    let _ = writeln!(out, "{s}");
+    if out.is_terminal() {
+        for (index, line) in s.lines().enumerate() {
+            if index == 0 || line.contains("Process (MiB)") || line.contains("Remote IP (MiB)") {
+                let _ = writeln!(out, "\x1b[1m{line}\x1b[0m");
+            } else if line.starts_with("Page ") {
+                let _ = writeln!(out, "\x1b[3m{line}\x1b[0m");
+            } else {
+                let _ = writeln!(out, "{line}");
+            }
+        }
+    } else {
+        let _ = writeln!(out, "{s}");
+    }
     let _ = out.flush();
 }
 
+/// Restore terminal settings when the input session ends, including on errors.
 pub struct Keys(Option<libc::termios>);
 impl Keys {
     pub fn start() -> Self {
         if !io::stdin().is_terminal() {
             return Self(None);
         }
+        // SAFETY: termios is a C structure with no invalid zero bit patterns;
+        // tcgetattr initializes it before we inspect or change its fields.
         let mut t = unsafe { std::mem::zeroed() };
         if unsafe { libc::tcgetattr(0, &mut t) } != 0 {
             return Self(None);
@@ -76,6 +115,7 @@ impl Keys {
         t.c_lflag &= !(libc::ICANON | libc::ECHO);
         t.c_cc[libc::VMIN] = 1;
         t.c_cc[libc::VTIME] = 0;
+        // SAFETY: t was initialized by tcgetattr and remains live for the call.
         if unsafe { libc::tcsetattr(0, libc::TCSANOW, &t) } != 0 {
             return Self(None);
         }
@@ -94,6 +134,7 @@ impl Keys {
                         revents: 0,
                     };
                     // Use unbuffered reads for the escape sequence as well.
+                    // SAFETY: p is one initialized pollfd, matching the count.
                     if unsafe { libc::poll(&mut p, 1, 45) } > 0
                         && stdin.read_exact(&mut byte).is_ok()
                         && byte[0] == b'['
@@ -115,11 +156,13 @@ impl Keys {
 impl Drop for Keys {
     fn drop(&mut self) {
         if let Some(t) = &self.0 {
+            // SAFETY: t is the saved termios value read from this terminal.
             unsafe { libc::tcsetattr(0, libc::TCSANOW, t) };
         }
     }
 }
 pub fn tty_size() -> (usize, usize) {
+    // SAFETY: winsize is a plain C structure; ioctl receives a writable buffer.
     let mut sz: libc::winsize = unsafe { std::mem::zeroed() };
     if unsafe { libc::ioctl(1, libc::TIOCGWINSZ, &mut sz) } == 0 && sz.ws_row > 0 && sz.ws_col > 0 {
         (sz.ws_row as usize, sz.ws_col as usize)
@@ -129,7 +172,9 @@ pub fn tty_size() -> (usize, usize) {
 }
 
 #[derive(Default)]
+/// Keep selection stable while browsing; page-one wrap resumes live ranking.
 pub struct Browser {
+    pub help: bool,
     pub process: Option<String>,
     pub keys: Vec<String>,
     pub cursor: usize,
@@ -152,6 +197,16 @@ impl Browser {
         self.cursor = self.cursor.min(self.keys.len().saturating_sub(1));
     }
     pub fn key(&mut self, key: u8, limit: usize) {
+        if key == b'?' {
+            self.help = !self.help;
+            return;
+        }
+        if self.help {
+            if key == b'b' || key == 127 {
+                self.help = false;
+            }
+            return;
+        }
         let n = self.keys.len();
         match key {
             b' ' if n > 0 => {

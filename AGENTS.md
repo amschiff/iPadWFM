@@ -8,6 +8,7 @@ This Rust 2024 application measures an iPad’s Wi-Fi traffic over USB and prese
 - `src/display.rs`: terminal input/output, navigation state, and Rust bindings to the native window.
 - `src/dns.rs`: background reverse DNS resolution and its in-memory cache.
 - `src/window.m`: Objective-C AppKit window, menus, and keyboard handling.
+- `tests/sanity.rs`: hardware-free executable smoke test; `HELP.txt` and `THIRD_PARTY_LICENSES.txt`: embedded offline documents.
 - `build.rs`: compiles the Objective-C bridge and links macOS frameworks.
 - `assets/Meter.icns`, `Info.plist`, and `build-app.sh`: application resources and bundle packaging. Generated artifacts belong under `target/`.
 
@@ -24,16 +25,28 @@ Live measurements require exactly one unlocked, trusted iPad connected by USB. K
 
 ## Coding Style & Naming Conventions
 
-Use four-space indentation. Format Rust with `cargo fmt`; check formatting with `cargo fmt --check`. Use `snake_case` for functions and modules, `UpperCamelCase` for types, and existing Objective-C naming conventions in `window.m`. Keep unsafe operations and cross-language bindings narrowly scoped, with comments explaining safety assumptions. Preserve the exact `idevice` dependency pin unless intentionally updating it.
+Use four-space indentation, `snake_case` functions/modules, and `UpperCamelCase` types. Follow existing Objective-C naming. Prefer explicit imports. Add `//!` module summaries and brief comments for invariants, threading, and unsafe/FFI safety assumptions. Keep unsafe code narrowly scoped. Preserve the exact `idevice` pin unless intentionally updating it.
+
+After every code edit, run:
+
+```sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+```
+
+Use `cargo fmt` to fix formatting. Resolve warnings rather than broadly suppressing lints.
 
 ## Testing Guidelines
 
-Tests use Rust’s built-in `#[test]` framework in `src/main.rs`. Name tests after observable behavior, such as `conflicting_direction_preserves_totals`. Add regression tests for accounting, direction inference, endpoint attribution, and navigation changes. No numeric coverage threshold is configured. For UI or connection changes, manually check both interfaces, disconnect errors, and quit behavior; report hardware checks separately from unit tests.
+Rust’s built-in harness runs unit tests in `src/main.rs` and the tiny `tests/sanity.rs` smoke test, which launches `--help` and `--licenses` without connecting to an iPad. Keep this development check hardware-free. Name regression tests after observable behavior. Cover accounting, connection recovery, and navigation changes; no coverage threshold is configured. Check native UI and hardware behavior separately.
 
 ## Commit & Pull Request Guidelines
 
-No Git history is available yet. Use concise, imperative commit subjects, for example `Fix direction reconciliation`. Pull requests should explain the behavior change, list validation performed, link relevant issues, and include screenshots for visible UI changes. Update `README.md` when controls or build instructions change.
+Use concise, imperative commit subjects, such as `Fix direction reconciliation`. Pull requests should describe behavior changes, validation, relevant issues, and screenshots for UI changes. Update `README.md` when controls or build instructions change.
 
 ## Data Handling
 
 Keep counters and DNS results in memory. Preserve the current behavior of writing no traffic history or packet captures.
+
+After dependency changes, regenerate the offline report with `python3 scripts/generate-licenses.py`; verify it with `python3 scripts/generate-licenses.py --check`.

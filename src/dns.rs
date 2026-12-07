@@ -1,3 +1,8 @@
+//! Nonblocking reverse DNS labels backed by one worker and a bounded job queue.
+//!
+//! The display thread only polls replies; libc name resolution stays off the
+//! capture path. Cache entries are pending (None) or completed (Some).
+
 use socket2::SockAddr;
 use std::ffi::CStr;
 use std::{
@@ -6,6 +11,7 @@ use std::{
     sync::mpsc::{self, Receiver, SyncSender},
 };
 
+/// Per-run DNS cache; dropping the job sender lets the worker finish and exit.
 pub struct Resolver {
     cache: HashMap<IpAddr, Option<String>>,
     jobs: SyncSender<IpAddr>,
@@ -19,7 +25,8 @@ impl Resolver {
             for ip in requests {
                 let addr: SockAddr = SocketAddr::new(ip, 0).into();
                 let mut buf = [0i8; 1025];
-                // getnameinfo writes a NUL-terminated name into the caller's buffer.
+                // SAFETY: addr and buf remain live, their lengths match their
+                // allocations, and the unused service buffer is null with size 0.
                 let ok = unsafe {
                     libc::getnameinfo(
                         addr.as_ptr().cast(),
@@ -32,6 +39,7 @@ impl Resolver {
                     )
                 } == 0;
                 let name = if ok {
+                    // SAFETY: successful getnameinfo NUL-terminates buf.
                     unsafe { CStr::from_ptr(buf.as_ptr()) }
                         .to_string_lossy()
                         .chars()
@@ -51,6 +59,7 @@ impl Resolver {
             replies,
         }
     }
+    /// Return a cached label or enqueue a lookup without blocking the caller.
     pub fn name(&mut self, ip: IpAddr) -> String {
         while let Ok((ip, name)) = self.replies.try_recv() {
             self.cache.insert(ip, Some(name));
